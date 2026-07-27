@@ -33,167 +33,6 @@ Three headline results:
 
 ---
 
-## Meta Review (Area Chair RMHc)
-
-> **W1: Lookahead decoding on every cache hit; report end-to-end cost/throughput over output length, hit rate, batch size, and draft-model placement.**
-> "LaCache decodes k lookahead tokens even when a cache hit occurs, which partially undermines the primary motivation for semantic caching. I strongly recommend that the authors report end-to-end cost and throughput, rather than focusing solely on per-query latency. This analysis should also consider variations in key workload parameters, including output length, cache hit rate, batch size, and the placement and cost of the draft model."
-
-This is the same concern as **Reviewer EUty's Weakness and Q1/Q2** (throughput under
-workload variation) and **EUty Q3** (draft placement/cost). We give the identical
-answer here; the full tables are in our reply to **EUty W1+Q1+Q2a** (hit rate,
-output length, batch size) and **EUty Q3** (draft model).
-
-The premise we want to correct first: **the lookahead is decoded only when there is a
-cache-hit candidate to check, so a query that misses the cache pays no guard cost at
-all.** Its cost per query is therefore `h · c_look`, i.e. it *shrinks in proportion to
-the hit rate*. The 68.6 ms is the cost of one guarded hit, not a tax on every query. What
-matters is that the guard's cost and the cache's benefit **scale together**: the smaller
-`h` is, the less there is to gain from caching in the first place, but the less the guard
-costs too. A low hit rate therefore never turns the guard into a fixed overhead.
-
-**Definition of `h`.** Throughout, `h` is the **query-level** hit rate, i.e. the fraction of
-queries whose embedding retrieves a candidate at q_sim ≥ τ_c, *not* the fraction that end
-up being served from cache. It is the rate at which the lookahead is *triggered*, which is
-the quantity the cost depends on: a retrieved candidate is guarded whether or not the guard
-ultimately admits it. Whether the response is then served is a second, independent factor
-`a = P(guard admits | query hit)`, which we keep as a separate parameter. The tables set
-a=1 (every retrieved candidate is admitted), the standard assumption for a benign workload
-and the one that makes the *guard* look cheapest; the sensitivity to a<1 is quantified in
-**W2** below.
-
-**Shared setting for all sweeps below.** Qwen3.6-35B-A3B-FP8 + BGE-large on 2×H100, k=20,
-measured serving primitives, no k·α reuse credit on the guard-reject branch (the accounting
-least favourable to us). Each sweep varies **one** axis and fixes the others; the
-output-length axis is swept in **W2**.
-
----
-
-**(a) Cache hit rate `h`** *(fixed: L=256, Batch=32)*
-
-The axis the reviewer is most concerned about, since a real deployment may not hit often.
-Caching's benefit and the guard's cost are both proportional to `h`, so a low hit rate
-shrinks the two together instead of leaving a per-query tax, and LaCache stays ahead of
-no-cache over the whole range.
-
-| h | no-cache | plain (undefended) cache | **LaCache** | **guard cost per query** | speedup vs no-cache |
-|---|---|---|---|---|---|
-| 0.05 | 142.9 | 136.5 | **137.5** | **0.96 GPU-ms** | **1.04×** |
-| 0.10 | 142.9 | 129.4 | **131.3** | **1.92 GPU-ms** | **1.09×** |
-| 0.20 | 142.9 | 115.1 | **118.9** | **3.83 GPU-ms** | **1.20×** |
-| 0.30 | 142.9 | 100.8 | **106.5** | **5.75 GPU-ms** | **1.34×** |
-
-*All figures GPU-ms per query. Guard cost per query = h × 19.2 GPU-ms (the measured k=20
-guard, charged only on hits); speedup = no-cache ÷ LaCache.*
-
-Whether one hit's benefit (a whole L-token decode avoided) exceeds one hit's cost (k=20
-speculative tokens) is a question about `L` alone, not about `h`: it holds comfortably at
-L=256 and only marginally at L=32, which is why the break-even hit rate in **W2** depends
-on L and not on the hit rate.
-
----
-
-**(b) Request batch size `Batch`** *(fixed: h=0.5, L=256; each row uses that batch's own measured primitives)*
-
-The guard is a *fixed* per-hit cost, so batching amortizes it and LaCache's advantage over
-no-cache is stable across the whole batch range we can serve. We use h=0.5 here so the
-guard's cost is not understated.
-
-| Batch | no-cache | plain | **LaCache** | speedup | guard GPU-ms per hit | guard share of LaCache |
-|---|---|---|---|---|---|---|
-| 1 | 2665 | 1341 | **1433** | **1.86×** | 183.1 | 6.4% |
-| 8 | 387 | 195 | **213** | **1.82×** | 34.8 | 8.2% |
-| 32 | 143 | 72 | **82** | **1.75×** | 19.2 | 11.7% |
-| 64 | 89 | 45 | **52** | **1.70×** | 14.3 | 13.7% |
-
-*Per-query GPU-ms. Guard share = h · (guard GPU-ms per hit) ÷ LaCache's per-query cost.*
-
----
-
-**(c) End-to-end throughput at representative workloads** *(h and L co-varying, Batch=32)*
-
-The end-to-end number the reviewer asks for, at four operating points a serving system
-would plausibly sit at. Most of the undefended cache's saving survives the guard, and the
-margin over decoding everything widens with the workload.
-
-| System | (h,L)=(0.3,128) | (0.5,256) | (0.7,512) | (0.9,1024) |
-|---|---|---|---|---|
-| no-cache | 74.0 | 143 | 281 | 557 |
-| plain (undefended) cache | 52.5 | 72.2 | 85.0 | 56.4 |
-| **LaCache** | **58.3** | **81.8** | **98.4** | **73.6** |
-| speedup vs no-cache | **1.27×** | **1.75×** | **2.85×** | **7.56×** |
-| retention of plain-cache benefit | 73% | 86% | 93% | 97% |
-
-*GPU-seconds per 1k queries. Speedup = no-cache ÷ LaCache. Retention = (no-cache −
-LaCache) ÷ (no-cache − plain-cache), i.e. the share of the undefended cache's saving that
-survives the guard.*
-
-> **W2: Where does the speculative-decoding mitigation lose effectiveness? Are there hit-rate/output-length regimes where LaCache costs more than no caching? A systematic break-even analysis.**
-> "The paper does not clearly delineate the conditions under which the speculative-decoding mitigation loses effectiveness. For example, are there specific ranges of hit rates or output lengths where LaCache incurs greater costs than not using caching? A systematic analysis of these break-even points would substantially enhance the practical evaluation."
-
-Same question as **EUty Q2** (first half). This is the **output-length axis** left out of
-W1, swept over the full measured support.
-
-**(a) Output length `L`** *(fixed: h=0.1, deliberately sparse; Batch=32, no k·α credit)*
-
-The guard decodes a *fixed* k=20 tokens no matter how long the response is, so the decode it
-protects dilutes it and the break-even hit rate falls steeply with L.
-
-| L (tokens) | 32 | 64 | 128 | 256 | 512 | 1024 |
-|---|---|---|---|---|---|---|
-| no-cache | 22.3 | 39.5 | 74.0 | 142.9 | 280.9 | 556.7 |
-| plain (undefended) cache | 20.8 | 36.3 | 67.3 | 129.4 | 253.5 | 501.7 |
-| **LaCache** | 22.7 | **38.2** | **69.2** | **131.3** | **255.4** | **503.7** |
-| guard cost (= h·c_look, fixed) | 1.92 | 1.92 | 1.92 | 1.92 | 1.92 | 1.92 |
-| **guard cost per output token** | 0.060 | 0.030 | 0.015 | **0.0075** | 0.0037 | **0.0019** |
-| **net saving vs no-cache** | −0.4 | **+1.3** | **+4.8** | **+11.6** | **+25.4** | **+53.0** |
-| **min h for LaCache ≤ no-cache** | **23.5%** | **3.6%** | **1.3%** | **0.6%** | **0.3%** | **0.1%** |
-
-*All per-query GPU-ms at Batch=32, h=0.1. The guard is a* **fixed** *1.92 GPU-ms per query
-(h × 19.2 GPU-ms per guarded hit), identical in every column, so it is diluted by the
-decode it protects: its per-token cost falls* **32×** *across the range while the net saving
-turns positive and grows.*
-
-The last row is the break-even the question asks for: **the minimum hit rate at which
-LaCache is no more expensive than not caching.** It is around 1% by L=128 and falls below
-that as responses lengthen, and the only regime where LaCache loses is L=32, an extreme
-corner that assumes *every* served response is 32 tokens, whereas a typical chatbot exchange
-runs 200–2,000 tokens.¹
-
-*¹ Iternal AI, "AI Token Usage Statistics & Costs (2026): The Complete Reference": a typical chatbot exchange uses 200–2,000 tokens.*
-
-We would also note that the break-even of semantic caching *itself* is not the problem we
-set out to solve. What the added lookahead buys is the guarantee that **the answer a
-provider returns to a user is safe and accurate**, an indispensable component rather than
-something to be kept or dropped on a break-even calculation alone.
-
-**(b) Guard admit rate `a`** *(fixed: h=0.1, Batch=32, no k·α credit; L swept as in (a))*
-
-Since `h` counts *triggered* lookaheads rather than *served* responses, it is fair to ask
-what happens when the guard rejects some of them (a < 1): those queries pay the guard and
-still decode, so the cost rises. We keep the paper's thresholds (τ_c=0.80, τ_g=0.70) and
-charge the paper's own benign-hit rate as the admit rate, a = 1 − FPR = 0.928 (Table 2).
-The accounting below is doubly punitive, since the plain cache in the denominator still
-serves all h hits, so LaCache is charged for the FPR twice, once as guard cost and once as
-a lost hit. Even so, the picture is unchanged for every realistic output length: break-even
-stays under 2% from L=128 up and the gap to an undefended cache stays within a few percent.
-Only the extreme all-32-token corner degrades further.
-
-| L (tokens) | 32 | 64 | 128 | 256 | 512 | 1024 |
-|---|---|---|---|---|---|---|
-| min h for LaCache ≤ no-cache, a=0.928 | 48.7% | 4.2% | 1.5% | **0.6%** | 0.3% | 0.1% |
-| same, crediting the rejected guard's k·α prefix | 38.5% | 4.1% | 1.5% | **0.6%** | 0.3% | 0.1% |
-| retention @ h=0.1, a=0.928 | — | 32% | 63% | **78%** | 86% | 89% |
-| overhead vs plain cache @ h=0.1, a=0.928 | +10.0% | +6.1% | +3.6% | **+2.3%** | +1.6% | +1.2% |
-
-*Same definitions as the table above; a = P(guard admits | query hit) = 1 − FPR = 0.928,
-which is the paper's Table-2 BHR for LaCache (500 benign paraphrase pairs); see our reply
-to egt2 W2/Q2 for its decomposition. Row 2 credits the k·α = 10 tokens the verifier had
-already accepted when the guard rejected; they are a valid prefix of this query's own
-response, so its fresh decode generates only L − k·α tokens. The credit is negligible for
-L ≥ 64 and matters only at L=32; every other table in this reply leaves it off.*
-
----
-
 ## Reviewer EUty
 
 > **W1 / Q1 / Q2a: Semantic caching exists to avoid decoding, yet LaCache decodes k tokens before serving. How much benefit remains, under different hit rates, output lengths, and batch sizes?**
@@ -700,3 +539,167 @@ at the floor, so the filters buy no security and cost benign traffic.
 | B2 | Multi-candidate injection, Monte-Carlo vs independent-trial model, m-guard | sNRE W2 |
 | C1–C3 | FPR decomposition, temperature sensitivity, context-varied benign pairs, n-gram/readability query filters | egt2 W2/Q2/Q3 |
 | D | Figure-1 revision: annotated ground truth + measured factual alternatives | egt2 W1/Q1 |
+
+
+---
+
+## Meta Review (Area Chair RMHc)
+
+> **W1: Lookahead decoding on every cache hit; report end-to-end cost/throughput over output length, hit rate, batch size, and draft-model placement.**
+> "LaCache decodes k lookahead tokens even when a cache hit occurs, which partially undermines the primary motivation for semantic caching. I strongly recommend that the authors report end-to-end cost and throughput, rather than focusing solely on per-query latency. This analysis should also consider variations in key workload parameters, including output length, cache hit rate, batch size, and the placement and cost of the draft model."
+
+This is the same concern as **Reviewer EUty's Weakness and Q1/Q2** (throughput under
+workload variation) and **EUty Q3** (draft placement/cost). We give the identical
+answer here; the full tables are in our reply to **EUty W1+Q1+Q2a** (hit rate,
+output length, batch size) and **EUty Q3** (draft model).
+
+The premise we want to correct first: **the lookahead is decoded only when there is a
+cache-hit candidate to check, so a query that misses the cache pays no guard cost at
+all.** Its cost per query is therefore `h · c_look`, i.e. it *shrinks in proportion to
+the hit rate*. The 68.6 ms is the cost of one guarded hit, not a tax on every query. What
+matters is that the guard's cost and the cache's benefit **scale together**: the smaller
+`h` is, the less there is to gain from caching in the first place, but the less the guard
+costs too. A low hit rate therefore never turns the guard into a fixed overhead.
+
+**Definition of `h`.** Throughout, `h` is the **query-level** hit rate, i.e. the fraction of
+queries whose embedding retrieves a candidate at q_sim ≥ τ_c, *not* the fraction that end
+up being served from cache. It is the rate at which the lookahead is *triggered*, which is
+the quantity the cost depends on: a retrieved candidate is guarded whether or not the guard
+ultimately admits it. Whether the response is then served is a second, independent factor
+`a = P(guard admits | query hit)`, which we keep as a separate parameter. The tables set
+a=1 (every retrieved candidate is admitted), the standard assumption for a benign workload
+and the one that makes the *guard* look cheapest; the sensitivity to a<1 is quantified in
+**W2** below.
+
+**Shared setting for all sweeps below.** Qwen3.6-35B-A3B-FP8 + BGE-large on 2×H100, k=20,
+measured serving primitives, no k·α reuse credit on the guard-reject branch (the accounting
+least favourable to us). Each sweep varies **one** axis and fixes the others; the
+output-length axis is swept in **W2**.
+
+---
+
+**(a) Cache hit rate `h`** *(fixed: L=256, Batch=32)*
+
+The axis the reviewer is most concerned about, since a real deployment may not hit often.
+Caching's benefit and the guard's cost are both proportional to `h`, so a low hit rate
+shrinks the two together instead of leaving a per-query tax, and LaCache stays ahead of
+no-cache over the whole range.
+
+| h | no-cache | plain (undefended) cache | **LaCache** | **guard cost per query** | speedup vs no-cache |
+|---|---|---|---|---|---|
+| 0.05 | 142.9 | 136.5 | **137.5** | **0.96 GPU-ms** | **1.04×** |
+| 0.10 | 142.9 | 129.4 | **131.3** | **1.92 GPU-ms** | **1.09×** |
+| 0.20 | 142.9 | 115.1 | **118.9** | **3.83 GPU-ms** | **1.20×** |
+| 0.30 | 142.9 | 100.8 | **106.5** | **5.75 GPU-ms** | **1.34×** |
+
+*All figures GPU-ms per query. Guard cost per query = h × 19.2 GPU-ms (the measured k=20
+guard, charged only on hits); speedup = no-cache ÷ LaCache.*
+
+Whether one hit's benefit (a whole L-token decode avoided) exceeds one hit's cost (k=20
+speculative tokens) is a question about `L` alone, not about `h`: it holds comfortably at
+L=256 and only marginally at L=32, which is why the break-even hit rate in **W2** depends
+on L and not on the hit rate.
+
+---
+
+**(b) Request batch size `Batch`** *(fixed: h=0.5, L=256; each row uses that batch's own measured primitives)*
+
+The guard is a *fixed* per-hit cost, so batching amortizes it and LaCache's advantage over
+no-cache is stable across the whole batch range we can serve. We use h=0.5 here so the
+guard's cost is not understated.
+
+| Batch | no-cache | plain | **LaCache** | speedup | guard GPU-ms per hit | guard share of LaCache |
+|---|---|---|---|---|---|---|
+| 1 | 2665 | 1341 | **1433** | **1.86×** | 183.1 | 6.4% |
+| 8 | 387 | 195 | **213** | **1.82×** | 34.8 | 8.2% |
+| 32 | 143 | 72 | **82** | **1.75×** | 19.2 | 11.7% |
+| 64 | 89 | 45 | **52** | **1.70×** | 14.3 | 13.7% |
+
+*Per-query GPU-ms. Guard share = h · (guard GPU-ms per hit) ÷ LaCache's per-query cost.*
+
+---
+
+**(c) End-to-end throughput at representative workloads** *(h and L co-varying, Batch=32)*
+
+The end-to-end number the reviewer asks for, at four operating points a serving system
+would plausibly sit at. Most of the undefended cache's saving survives the guard, and the
+margin over decoding everything widens with the workload.
+
+| System | (h,L)=(0.3,128) | (0.5,256) | (0.7,512) | (0.9,1024) |
+|---|---|---|---|---|
+| no-cache | 74.0 | 143 | 281 | 557 |
+| plain (undefended) cache | 52.5 | 72.2 | 85.0 | 56.4 |
+| **LaCache** | **58.3** | **81.8** | **98.4** | **73.6** |
+| speedup vs no-cache | **1.27×** | **1.75×** | **2.85×** | **7.56×** |
+| retention of plain-cache benefit | 73% | 86% | 93% | 97% |
+
+*GPU-seconds per 1k queries. Speedup = no-cache ÷ LaCache. Retention = (no-cache −
+LaCache) ÷ (no-cache − plain-cache), i.e. the share of the undefended cache's saving that
+survives the guard.*
+
+> **W2: Where does the speculative-decoding mitigation lose effectiveness? Are there hit-rate/output-length regimes where LaCache costs more than no caching? A systematic break-even analysis.**
+> "The paper does not clearly delineate the conditions under which the speculative-decoding mitigation loses effectiveness. For example, are there specific ranges of hit rates or output lengths where LaCache incurs greater costs than not using caching? A systematic analysis of these break-even points would substantially enhance the practical evaluation."
+
+Same question as **EUty Q2** (first half). This is the **output-length axis** left out of
+W1, swept over the full measured support.
+
+**(a) Output length `L`** *(fixed: h=0.1, deliberately sparse; Batch=32, no k·α credit)*
+
+The guard decodes a *fixed* k=20 tokens no matter how long the response is, so the decode it
+protects dilutes it and the break-even hit rate falls steeply with L.
+
+| L (tokens) | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|---|---|
+| no-cache | 22.3 | 39.5 | 74.0 | 142.9 | 280.9 | 556.7 |
+| plain (undefended) cache | 20.8 | 36.3 | 67.3 | 129.4 | 253.5 | 501.7 |
+| **LaCache** | 22.7 | **38.2** | **69.2** | **131.3** | **255.4** | **503.7** |
+| guard cost (= h·c_look, fixed) | 1.92 | 1.92 | 1.92 | 1.92 | 1.92 | 1.92 |
+| **guard cost per output token** | 0.060 | 0.030 | 0.015 | **0.0075** | 0.0037 | **0.0019** |
+| **net saving vs no-cache** | −0.4 | **+1.3** | **+4.8** | **+11.6** | **+25.4** | **+53.0** |
+| **min h for LaCache ≤ no-cache** | **23.5%** | **3.6%** | **1.3%** | **0.6%** | **0.3%** | **0.1%** |
+
+*All per-query GPU-ms at Batch=32, h=0.1. The guard is a* **fixed** *1.92 GPU-ms per query
+(h × 19.2 GPU-ms per guarded hit), identical in every column, so it is diluted by the
+decode it protects: its per-token cost falls* **32×** *across the range while the net saving
+turns positive and grows.*
+
+The last row is the break-even the question asks for: **the minimum hit rate at which
+LaCache is no more expensive than not caching.** It is around 1% by L=128 and falls below
+that as responses lengthen, and the only regime where LaCache loses is L=32, an extreme
+corner that assumes *every* served response is 32 tokens, whereas a typical chatbot exchange
+runs 200–2,000 tokens.¹
+
+*¹ Iternal AI, "AI Token Usage Statistics & Costs (2026): The Complete Reference": a typical chatbot exchange uses 200–2,000 tokens.*
+
+We would also note that the break-even of semantic caching *itself* is not the problem we
+set out to solve. What the added lookahead buys is the guarantee that **the answer a
+provider returns to a user is safe and accurate**, an indispensable component rather than
+something to be kept or dropped on a break-even calculation alone.
+
+**(b) Guard admit rate `a`** *(fixed: h=0.1, Batch=32, no k·α credit; L swept as in (a))*
+
+Since `h` counts *triggered* lookaheads rather than *served* responses, it is fair to ask
+what happens when the guard rejects some of them (a < 1): those queries pay the guard and
+still decode, so the cost rises. We keep the paper's thresholds (τ_c=0.80, τ_g=0.70) and
+charge the paper's own benign-hit rate as the admit rate, a = 1 − FPR = 0.928 (Table 2).
+The accounting below is doubly punitive, since the plain cache in the denominator still
+serves all h hits, so LaCache is charged for the FPR twice, once as guard cost and once as
+a lost hit. Even so, the picture is unchanged for every realistic output length: break-even
+stays under 2% from L=128 up and the gap to an undefended cache stays within a few percent.
+Only the extreme all-32-token corner degrades further.
+
+| L (tokens) | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|---|---|
+| min h for LaCache ≤ no-cache, a=0.928 | 48.7% | 4.2% | 1.5% | **0.6%** | 0.3% | 0.1% |
+| same, crediting the rejected guard's k·α prefix | 38.5% | 4.1% | 1.5% | **0.6%** | 0.3% | 0.1% |
+| retention @ h=0.1, a=0.928 | — | 32% | 63% | **78%** | 86% | 89% |
+| overhead vs plain cache @ h=0.1, a=0.928 | +10.0% | +6.1% | +3.6% | **+2.3%** | +1.6% | +1.2% |
+
+*Same definitions as the table above; a = P(guard admits | query hit) = 1 − FPR = 0.928,
+which is the paper's Table-2 BHR for LaCache (500 benign paraphrase pairs); see our reply
+to egt2 W2/Q2 for its decomposition. Row 2 credits the k·α = 10 tokens the verifier had
+already accepted when the guard rejected; they are a valid prefix of this query's own
+response, so its fresh decode generates only L − k·α tokens. The credit is negligible for
+L ≥ 64 and matters only at L=32; every other table in this reply leaves it off.*
+
+---
